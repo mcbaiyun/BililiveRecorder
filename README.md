@@ -12,6 +12,12 @@
 
 [简体中文 README | Simplified Chinese](README_CN.md)
 
+> **Fork note**
+>
+> This repository is a fork of [`BililiveRecorder/BililiveRecorder`](https://github.com/BililiveRecorder/BililiveRecorder), maintained by `mcbaiyun` for learning and research purposes. It is not officially affiliated with the upstream project. On top of the upstream functionality, this branch adds one small enhancement: when a room only exposes HLS/fMP4 streams, it invokes an external `ffmpeg` to **remux only (no re-encoding)** before feeding the existing FLV recording pipeline.
+>
+> These additions come from personal study and troubleshooting. They are not guaranteed to stay compatible with future upstream versions and do not represent the upstream project's position.
+
 GitHub is a global platform, and theoretically, everyone should use English. But since this project is mostly meant for Chinese user and rely on a Chinese website [BiliBili](https://live.bilibili.com) ([_wikipedia_](https://en.wikipedia.org/wiki/Bilibili)), most things related to this project like code comments, documentations and other related repositories are written in Chinese. This README file will always use English so people like _you_ can understand what is this, and perhaps make some use out of it.
 
 Software UI is available in
@@ -34,6 +40,16 @@ Docker images can be pulled from [Docker Hub `bililive/recorder`](https://hub.do
 
 See [rec.danmuji.org/install/versions](https://rec.danmuji.org/install/versions/) for step by step installation guides (in Chinese).
 
+### HLS/fMP4 fallback (fork addition)
+
+Some rooms may no longer expose a directly recordable FLV stream and only provide HLS/fMP4 (`.m3u8`). In that case this fork invokes an external `ffmpeg` to **remux only (no re-encoding)** into FLV before passing the data to the existing recording pipeline. Image quality is unaffected.
+
+- Windows: place `ffmpeg.exe` in the application directory or the current directory, or add it to `PATH`
+- Linux/macOS: install `ffmpeg` and make sure it is available in `PATH`
+- Alternatively, set the `BILILIVE_RECORDER_FFMPEG` environment variable to the full path of the executable
+
+Rooms that still provide FLV streams behave exactly like upstream and do not require ffmpeg.
+
 ## Feature
 
 - Easy to use
@@ -41,11 +57,11 @@ See [rec.danmuji.org/install/versions](https://rec.danmuji.org/install/versions/
 - Record multiple stream at same time
 - Fix broken recording caused by broken bilibili stream server
 - Toolbox mode to fix broken bilibili stream recording recorded by other software<sup>1</sup>
-- Pure C#, no native dependency like ffmpeg<sup>2</sup>
+- Core recording logic is pure C#; an external ffmpeg is only required for the HLS/fMP4 fallback, where it performs remuxing only<sup>2</sup>
 - Open source!
 
 <sup>1</sup>: Only unprocessed flv file downloaded directly from stream servers can be fixed. If the file is downloaded or processed by FFmpeg it no longer can be fixed, FFmpeg will fvck up the already broken recording even further.  
-<sup>2</sup>: A minimal version of FFmpeg is bundled with the desktop edition of BililiveRecorder for the remux feature in toolbox.
+<sup>2</sup>: A minimal version of FFmpeg is bundled with the desktop edition of BililiveRecorder for the remux feature in toolbox. This fork's HLS/fMP4 fallback also calls an external ffmpeg for remuxing only, with no re-encoding.
 
 ## Versioning
 

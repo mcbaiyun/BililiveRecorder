@@ -270,7 +270,6 @@ namespace BililiveRecorder.Core.Recording
                             };
                         }
                     }
-
                     // invalid
                     return new StreamCodecQn
                     {
@@ -296,7 +295,7 @@ namespace BililiveRecorder.Core.Recording
             }
 
             const int DefaultQn = 10000;
-            var codecItems = await this.apiClient.GetCodecItemInStreamUrlAsync(roomid: roomid, qn: DefaultQn).ConfigureAwait(false);
+            var codecItems = await this.apiClient.GetCodecItemInStreamUrlAsync(roomid: roomid, qn: DefaultQn, logger: this.logger).ConfigureAwait(false);
             //?? throw new Exception("no supported stream url, qn: " + DefaultQn);
 
             var allAvailableCodecQn = new List<StreamCodecQn>();
@@ -317,7 +316,6 @@ namespace BililiveRecorder.Core.Recording
                     Qn = x
                 }));
             }
-
             StreamCodecQn selectedCodecQn;
             // Select first avaiable qn
             foreach (var qn in allowedQn)
@@ -338,7 +336,7 @@ namespace BililiveRecorder.Core.Recording
             if (selectedCodecQn.Qn != DefaultQn)
             {
                 // 最终选择的 qn 与默认不同，需要重新请求一次
-                codecItems = await this.apiClient.GetCodecItemInStreamUrlAsync(roomid: roomid, qn: selectedCodecQn.Qn).ConfigureAwait(false);
+                codecItems = await this.apiClient.GetCodecItemInStreamUrlAsync(roomid: roomid, qn: selectedCodecQn.Qn, logger: this.logger).ConfigureAwait(false);
             }
 
             var item = selectedCodecQn.Codec switch
@@ -372,6 +370,9 @@ namespace BililiveRecorder.Core.Recording
 
         protected async Task<Stream> GetStreamAsync(string fullUrl, int timeout)
         {
+            if (IsHlsPlaylistUrl(fullUrl))
+                return this.GetStreamFromHls(fullUrl);
+
             var client = this.CreateHttpClient();
 
             var streamHostInfoBuilder = new StringBuilder();
@@ -488,6 +489,163 @@ namespace BililiveRecorder.Core.Recording
                     default:
                         throw new Exception(string.Format("尝试下载直播流时服务器返回了 ({0}){1}", resp.StatusCode, resp.ReasonPhrase));
                 }
+            }
+        }
+
+        private static bool IsHlsPlaylistUrl(string url)
+        {
+            if (string.IsNullOrWhiteSpace(url)) return false;
+            if (!Uri.TryCreate(url, UriKind.Absolute, out var uri)) return false;
+            return uri.AbsolutePath.EndsWith(".m3u8", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private Stream GetStreamFromHls(string fullUrl)
+        {
+            var ffmpegPath = FindFFmpegPath();
+            if (ffmpegPath is null)
+                throw new Exception("未找到 ffmpeg，无法录制 HLS/fMP4 流。请设置环境变量 BILILIVE_RECORDER_FFMPEG 指向 ffmpeg 可执行文件。");
+
+            var psi = new ProcessStartInfo
+            {
+                FileName = ffmpegPath,
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true,
+            };
+#if NET6_0_OR_GREATER
+            psi.ArgumentList.Add("-hide_banner");
+            psi.ArgumentList.Add("-loglevel");
+            psi.ArgumentList.Add("warning");
+            psi.ArgumentList.Add("-nostdin");
+            psi.ArgumentList.Add("-i");
+            psi.ArgumentList.Add(fullUrl);
+            psi.ArgumentList.Add("-c");
+            psi.ArgumentList.Add("copy");
+            psi.ArgumentList.Add("-f");
+            psi.ArgumentList.Add("flv");
+            psi.ArgumentList.Add("pipe:1");
+#else
+            psi.Arguments = "-hide_banner -loglevel warning -nostdin -i \"" + fullUrl.Replace("\"", "\\\"") + "\" -c copy -f flv pipe:1";
+#endif
+
+            var process = Process.Start(psi) ?? throw new Exception("无法启动 ffmpeg: " + ffmpegPath);
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    string? line;
+                    while ((line = await process.StandardError.ReadLineAsync().ConfigureAwait(false)) is not null)
+                        this.logger.Debug("ffmpeg: {Message}", line);
+                }
+                catch
+                {
+                    // ignore
+                }
+            });
+
+            this.logger.Information("HLS/fMP4 流将通过 ffmpeg 转封装为 FLV 后录制: {Ffmpeg}", ffmpegPath);
+            this.streamHostFull = new Uri(fullUrl).Host + " (ffmpeg HLS->FLV)";
+            return new FfmpegProcessStream(process);
+        }
+
+        private static string? FindFFmpegPath()
+        {
+            var configured = Environment.GetEnvironmentVariable("BILILIVE_RECORDER_FFMPEG");
+            if (!string.IsNullOrWhiteSpace(configured) && File.Exists(configured)) return configured;
+
+            var isWindows = Path.DirectorySeparatorChar == '\\';
+            var exeName = isWindows ? "ffmpeg.exe" : "ffmpeg";
+
+            var candidates = new[]
+            {
+                Path.Combine(AppContext.BaseDirectory, exeName),
+                Path.Combine(Directory.GetCurrentDirectory(), exeName),
+            };
+
+            foreach (var candidate in candidates)
+            {
+                if (File.Exists(candidate)) return candidate;
+            }
+
+            var path = Environment.GetEnvironmentVariable("PATH");
+            if (!string.IsNullOrWhiteSpace(path))
+            {
+                foreach (var dir in path.Split(Path.PathSeparator))
+                {
+                    if (string.IsNullOrWhiteSpace(dir)) continue;
+                    var candidate = Path.Combine(dir.Trim(), exeName);
+                    if (File.Exists(candidate)) return candidate;
+                }
+            }
+
+            return null;
+        }
+
+        private sealed class FfmpegProcessStream : Stream
+        {
+            private readonly Process process;
+            private readonly Stream inner;
+            private int disposed;
+
+            public FfmpegProcessStream(Process process)
+            {
+                this.process = process ?? throw new ArgumentNullException(nameof(process));
+                this.inner = process.StandardOutput.BaseStream;
+            }
+
+            public override bool CanRead => true;
+            public override bool CanSeek => false;
+            public override bool CanWrite => false;
+            public override long Length => throw new NotSupportedException();
+            public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+
+            public override void Flush() { }
+
+            public override int Read(byte[] buffer, int offset, int count) => this.inner.Read(buffer, offset, count);
+
+            public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) => this.inner.ReadAsync(buffer, offset, count, cancellationToken);
+
+#if NET6_0_OR_GREATER
+            public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) => this.inner.ReadAsync(buffer, cancellationToken);
+#endif
+
+            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+            public override void SetLength(long value) => throw new NotSupportedException();
+            public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+            protected override void Dispose(bool disposing)
+            {
+                if (Interlocked.Exchange(ref this.disposed, 1) == 0)
+                {
+                    try
+                    {
+                        if (!this.process.HasExited)
+                        {
+#if NET6_0_OR_GREATER
+                            this.process.Kill(entireProcessTree: true);
+#else
+                            this.process.Kill();
+#endif
+                        }
+                    }
+                    catch
+                    {
+                        // ignore
+                    }
+
+                    try
+                    {
+                        this.process.Dispose();
+                    }
+                    catch
+                    {
+                        // ignore
+                    }
+                }
+
+                if (disposing) this.inner.Dispose();
+                base.Dispose(disposing);
             }
         }
         #endregion
